@@ -1,0 +1,91 @@
+name: Build iOS IPA (Unsigned)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - dev
+      - ios-build
+
+env:
+  XCODE_VERSION: "26.3"
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # device_info_plus >= 12.4.0 uses iOS 26.1+ SDK APIs (isiOSAppOnVision).
+      # macos-15 defaults to Xcode 16.4, so explicitly switch to Xcode 26.x.
+      - name: Select Xcode 26.x
+        run: |
+          if [ -d "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer" ]; then
+            sudo xcode-select --switch "/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          else
+            LATEST_XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+            if [ -n "$LATEST_XCODE" ]; then
+              sudo xcode-select --switch "$LATEST_XCODE/Contents/Developer"
+            else
+              echo "::error::Xcode 26.x not found on runner"
+              ls -la /Applications
+              exit 1
+            fi
+          fi
+          xcodebuild -version
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: simple_live_app/.fvmrc
+          cache: true
+
+      - name: Install Flutter dependencies
+        working-directory: simple_live_app
+        run: flutter pub get
+
+      - name: Build iOS (Release, No Codesign)
+        working-directory: simple_live_app
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        id: package
+        working-directory: simple_live_app
+        run: |
+          APP_VERSION=$(awk '/^version:/{print $2}' pubspec.yaml | cut -d'+' -f1 | tr -d '\r')
+          IPA_NAME="SimpleLive-${APP_VERSION}-ios-unsigned.ipa"
+          OUT_DIR="build/ios/iphoneos"
+
+          rm -rf "${OUT_DIR}/Payload" "${OUT_DIR}/${IPA_NAME}"
+          mkdir -p "${OUT_DIR}/Payload"
+          cp -R "${OUT_DIR}/Runner.app" "${OUT_DIR}/Payload/Runner.app"
+
+          (cd "${OUT_DIR}" && zip -q -r "${IPA_NAME}" Payload)
+
+          IPA_PATH="simple_live_app/${OUT_DIR}/${IPA_NAME}"
+          IPA_SIZE=$(du -h "${OUT_DIR}/${IPA_NAME}" | awk '{print $1}')
+          IPA_SHA256=$(shasum -a 256 "${OUT_DIR}/${IPA_NAME}" | awk '{print $1}')
+
+          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ipa_path=${IPA_PATH}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Simple Live iOS IPA Build Complete"
+            echo "- **File**: \`${IPA_NAME}\`"
+            echo "- **Version**: \`${APP_VERSION}\`"
+            echo "- **Size**: \`${IPA_SIZE}\`"
+            echo "- **SHA-256**: \`${IPA_SHA256}\`"
+            echo "- **Install**: Download the \`SimpleLive-iOS-IPA\` artifact below, unzip it, and sideload with AltStore / SideStore / Sideloadly / TrollStore."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: SimpleLive-iOS-IPA
+          path: ${{ steps.package.outputs.ipa_path }}
+          retention-days: 30
